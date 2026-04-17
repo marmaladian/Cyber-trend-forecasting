@@ -6,6 +6,8 @@
 /Data_Preparation/Elsevier_Attacks/geckodriver.log
 /Data_Preparation/Elsevier_PTs/geckodriver.log
 /Data_Preparation/Elsevier_PTs/dump.json
+/Data_Preparation/Hacker_News/.hn_cache*
+/Data_Preparation/Hacker_News/.secrets/
 /Data_Preparation/cookies.py
 /Data_Preparation/scopus_cookies.pkl
 /geckodriver.log

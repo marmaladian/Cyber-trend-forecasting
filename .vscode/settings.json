@@ -1,7 +1,7 @@
 {
     "python-envs.defaultEnvManager": "ms-python.python:conda",
-    "python-envs.defaultPackageManager": "ms-python.python:conda"
+    "python-envs.defaultPackageManager": "ms-python.python:conda",
     "files.exclude": {
-	"Data_Preparation/Hacker_News/.hn_cache*/*": true,
+	    "Data_Preparation/Hacker_News/.hn_cache*/*": true
     }
 }

@@ -3,7 +3,7 @@ Lightweight Hacker News suitability pilot for cyber-incident extraction.
 
 Goal:
 - Quickly test whether HN can provide useful incident signal for this project.
-- Keep logic simple and transparent (rule-based scoring, no ML).
+- Keep logic simple and transparent (rule-based by default, optional LLM classifier).
 - Output a monthly Attack-Country matrix compatible with CSIS/Hackmageddon style.
 
 Outputs:
@@ -13,6 +13,7 @@ Outputs:
 
 import argparse
 import csv
+import glob
 import html
 import hashlib
 import os
@@ -28,9 +29,15 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 import json
+import math
 
 HN_API_BASE = "https://hacker-news.firebaseio.com/v0"
 USER_AGENT = "CyberTrend-HN-Pilot/1.0"
+
+CLASSIFICATION_MODES = ("rules", "llm", "hybrid")
+LLM_PROVIDERS = ("ollama", "openrouter", "custom")
+DEFAULT_OLLAMA_ENDPOINT = "http://127.0.0.1:11434/api/generate"
+DEFAULT_OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 
 COUNTRIES = [
     "US", "GB", "CA", "AU", "UA", "RU", "FR", "DE", "BR", "CN", "JP", "PK",
@@ -174,6 +181,73 @@ def parse_args():
     parser.add_argument("--output-file", default="", help="Monthly matrix output CSV")
     parser.add_argument("--diagnostics-file", default="", help="Diagnostics output CSV")
     parser.add_argument("--summary-file", default="", help="Post-run summary metrics CSV")
+    parser.add_argument(
+        "--classification-mode",
+        choices=CLASSIFICATION_MODES,
+        default="rules",
+        help="Classification strategy: rules (default), llm, or hybrid",
+    )
+    parser.add_argument(
+        "--llm-provider",
+        choices=LLM_PROVIDERS,
+        default="ollama",
+        help="LLM provider for --classification-mode llm|hybrid",
+    )
+    parser.add_argument(
+        "--llm-endpoint",
+        default="",
+        help="LLM HTTP endpoint override (provider-specific default is used when omitted)",
+    )
+    parser.add_argument(
+        "--llm-model",
+        default="qwen2.5:1.5b",
+        help="Model name for LLM classification",
+    )
+    parser.add_argument(
+        "--llm-api-key-env",
+        default="OPENROUTER_API_KEY",
+        help="Environment variable containing API key for openrouter/custom providers",
+    )
+    parser.add_argument(
+        "--llm-api-key-file",
+        default="",
+        help="Path to a text file containing API key (preferred for local secrets)",
+    )
+    parser.add_argument(
+        "--llm-timeout",
+        type=float,
+        default=30.0,
+        help="Timeout in seconds for LLM HTTP calls",
+    )
+    parser.add_argument(
+        "--llm-request-delay",
+        type=float,
+        default=0.0,
+        help="Optional delay after each LLM request to stay under free-tier rate limits",
+    )
+    parser.add_argument(
+        "--llm-max-chars",
+        type=int,
+        default=5000,
+        help="Max characters sent to LLM context per story",
+    )
+    parser.add_argument(
+        "--llm-min-confidence",
+        type=float,
+        default=0.60,
+        help="For hybrid mode, minimum LLM confidence required to override rules",
+    )
+    parser.add_argument(
+        "--llm-disable-early-reject",
+        action="store_true",
+        help="In llm/hybrid mode, disable rule-based early reject prefilter",
+    )
+    parser.add_argument(
+        "--status-every",
+        type=int,
+        default=25,
+        help="When --verbose is enabled, print in-batch progress every N story IDs",
+    )
     parser.add_argument("--verbose", action="store_true", help="Print progress details")
     return parser.parse_args()
 
@@ -229,6 +303,37 @@ def candidate_cache_path(cache_dir, start_dt, max_items):
     return os.path.join(cache_dir, "meta", f"candidates_{key}.json")
 
 
+def load_cached_story_candidates(cache_dir, start_dt, max_items, verbose=False):
+    """Load cached story IDs from exact cache key, with fallback to latest candidates_*.json."""
+    if not cache_dir:
+        return None
+
+    exact_path = candidate_cache_path(cache_dir, start_dt, max_items)
+    exact_payload = safe_read_json(exact_path)
+    if isinstance(exact_payload, dict) and isinstance(exact_payload.get("story_ids"), list):
+        story_ids = exact_payload.get("story_ids")
+        if story_ids:
+            if verbose:
+                print(f"Loaded story candidates from cache meta: {len(story_ids)}")
+            return story_ids
+
+    meta_glob = os.path.join(cache_dir, "meta", "candidates_*.json")
+    candidates_files = glob.glob(meta_glob)
+    if not candidates_files:
+        return None
+
+    latest_file = max(candidates_files, key=os.path.getmtime)
+    latest_payload = safe_read_json(latest_file)
+    if isinstance(latest_payload, dict) and isinstance(latest_payload.get("story_ids"), list):
+        story_ids = latest_payload.get("story_ids")
+        if story_ids:
+            if verbose:
+                print(f"Loaded story candidates from latest cache meta: {len(story_ids)} ({os.path.basename(latest_file)})")
+            return story_ids
+
+    return None
+
+
 def fetch_item(item_id, timeout, request_delay=0.0, use_cache=False, cache_dir=""):
     cache_path = item_cache_path(cache_dir, item_id) if use_cache and cache_dir else ""
     if cache_path:
@@ -254,7 +359,25 @@ def checkpoint_config(args):
         "max_comments": args.max_comments,
         "min_score": args.min_score,
         "request_delay": args.request_delay,
+        "classification_mode": args.classification_mode,
+        "llm_provider": args.llm_provider,
+        "llm_endpoint": args.llm_endpoint,
+        "llm_model": args.llm_model,
+        "llm_request_delay": args.llm_request_delay,
+        "llm_min_confidence": args.llm_min_confidence,
+        "llm_disable_early_reject": args.llm_disable_early_reject,
     }
+
+
+def checkpoint_matches_core_config(checkpoint_cfg, args):
+    if not isinstance(checkpoint_cfg, dict):
+        return False
+    core_keys = ("days_back", "max_items", "batch_size", "max_comments", "min_score", "request_delay")
+    expected = checkpoint_config(args)
+    for key in core_keys:
+        if checkpoint_cfg.get(key) != expected.get(key):
+            return False
+    return True
 
 
 def load_checkpoint(path):
@@ -271,7 +394,8 @@ def save_checkpoint(path, payload):
 def diagnostics_fields():
     return [
         "story_id", "story_time", "period", "title", "url", "score", "accepted",
-        "reasons", "attacks", "countries", "comment_count", "descendants"
+        "reasons", "attacks", "countries", "comment_count", "descendants",
+        "classifier", "llm_confidence", "llm_rationale", "llm_error"
     ]
 
 
@@ -566,6 +690,420 @@ def score_incident(story_text, source_url, title):
     return score, ";".join(reasons)
 
 
+def fetch_json_post(url, payload, timeout, headers=None, retries=4):
+    data = json.dumps(payload).encode("utf-8")
+    base_headers = {
+        "User-Agent": USER_AGENT,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if headers:
+        base_headers.update(headers)
+
+    for attempt in range(retries):
+        req = Request(url, data=data, headers=base_headers, method="POST")
+        try:
+            with urlopen(req, timeout=timeout) as response:
+                body = response.read().decode("utf-8")
+                return {"ok": True, "status": getattr(response, "status", 200), "body": json.loads(body)}
+        except HTTPError as error:
+            error_body = ""
+            try:
+                error_body = error.read().decode("utf-8", errors="ignore")
+            except OSError:
+                error_body = ""
+
+            if error.code == 429:
+                retry_after = 0.0
+                try:
+                    retry_after = float(error.headers.get("Retry-After", "0") or 0)
+                except (TypeError, ValueError):
+                    retry_after = 0.0
+                if retry_after <= 0:
+                    retry_after = min(60.0, 2.0 ** attempt)
+                if attempt < retries - 1:
+                    print(f"LLM request rate-limited (429); waiting {retry_after:.1f}s before retry {attempt + 2}/{retries}", flush=True)
+                    time.sleep(retry_after)
+                    continue
+
+            if attempt == retries - 1:
+                return {"ok": False, "error": f"http_{error.code}", "detail": error_body[:500]}
+            wait_seconds = min(10.0, 0.5 * (attempt + 1))
+            print(f"LLM request failed with HTTP {error.code}; waiting {wait_seconds:.1f}s before retry {attempt + 2}/{retries}", flush=True)
+            time.sleep(wait_seconds)
+        except (URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
+            if attempt == retries - 1:
+                return {"ok": False, "error": type(error).__name__.lower(), "detail": str(error)[:500]}
+            wait_seconds = min(10.0, 0.5 * (attempt + 1))
+            print(f"LLM request failed with {type(error).__name__}; waiting {wait_seconds:.1f}s before retry {attempt + 2}/{retries}", flush=True)
+            time.sleep(wait_seconds)
+    return None
+
+
+def default_llm_endpoint(provider):
+    if provider == "ollama":
+        return DEFAULT_OLLAMA_ENDPOINT
+    if provider == "openrouter":
+        return DEFAULT_OPENROUTER_ENDPOINT
+    return ""
+
+
+def normalize_attack_list(values):
+    if not isinstance(values, list):
+        return []
+    allowed = set(ATTACKS)
+    normalized = []
+    seen = set()
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        candidate = value.strip()
+        if candidate in allowed and candidate not in seen:
+            normalized.append(candidate)
+            seen.add(candidate)
+    return normalized
+
+
+def normalize_country_list(values):
+    if not isinstance(values, list):
+        return []
+    allowed = {country for country in COUNTRIES if country != "ALL"}
+    normalized = []
+    seen = set()
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        candidate = value.strip().upper()
+        if candidate in allowed and candidate not in seen:
+            normalized.append(candidate)
+            seen.add(candidate)
+    return normalized
+
+
+def normalize_country_codes(value):
+    allowed = {country for country in COUNTRIES if country != "ALL"}
+    normalized = []
+    seen = set()
+
+    if isinstance(value, str):
+        raw = value.strip().upper()
+        if not raw:
+            return []
+        if raw == "?":
+            return ["?"]
+        tokens = [token for token in re.split(r"[^A-Z?]+", raw) if token]
+    elif isinstance(value, list):
+        tokens = []
+        for item in value:
+            if isinstance(item, str):
+                tokens.extend([token for token in re.split(r"[^A-Z?]+", item.strip().upper()) if token])
+    else:
+        return []
+
+    for token in tokens:
+        if token == "?":
+            continue
+        if token in allowed and token not in seen:
+            normalized.append(token)
+            seen.add(token)
+    return normalized
+
+
+def truncate_text(text, max_chars):
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    head = text[:max_chars]
+    return f"{head}\n\n[TRUNCATED]"
+
+
+def parse_json_from_text(raw_text):
+    if not raw_text or not isinstance(raw_text, str):
+        return None
+    text = raw_text.strip()
+    if not text:
+        return None
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return None
+
+    snippet = text[start:end + 1]
+    try:
+        return json.loads(snippet)
+    except json.JSONDecodeError:
+        return None
+
+
+def load_llm_api_key(api_key_file, api_key_env):
+    if api_key_file:
+        try:
+            with open(api_key_file, "r", encoding="utf-8") as f:
+                key = f.read().strip()
+                if key:
+                    return key
+        except OSError:
+            pass
+    return os.getenv(api_key_env, "").strip()
+
+
+def build_llm_classification_prompt(title, body, url, combined_text, max_chars):
+    allowed_attacks = ", ".join(ATTACKS)
+    allowed_countries = ", ".join([country for country in COUNTRIES if country != "ALL"])
+    clipped = truncate_text(combined_text, max_chars)
+
+    return (
+        "Classify this Hacker News story for cyber-incident extraction. "
+        "Return ONLY valid JSON with this schema: "
+        "{\"is_real_incident\": bool, \"attacks\": [string], \"victim_country_codes\": string, "
+        "\"confidence\": number, \"rationale\": string}.\n"
+        "Rules:\n"
+        "- is_real_incident=true only for specific real-world cyber incidents, breaches, attacks, or exploitation events.\n"
+        "- Exclude tutorials, opinions, prevention advice, tools, product launches, and research-only writeups without a concrete incident victim.\n"
+        "- attacks must be chosen only from this list: "
+        f"{allowed_attacks}.\n"
+        "- victim_country_codes must be ONLY victim country codes (not attacker origin), using '-' as a separator.\n"
+        f"- valid country codes are: {allowed_countries}.\n"
+        "- victim_country_codes must be one of: '?' or a dash-separated code list like 'US' or 'US-GB'.\n"
+        "- Do not output broad/global lists. If evidence is unclear, use '?'.\n"
+        "- If is_real_incident=false then attacks must be ['Unknown'] and victim_country_codes must be '?'.\n"
+        "- confidence must be a value between 0 and 1.\n"
+        "- rationale must be a short phrase.\n\n"
+        f"TITLE: {title}\n"
+        f"BODY: {body}\n"
+        f"URL: {url}\n"
+        f"TEXT: {clipped}\n"
+    )
+
+
+def llm_classify_story(args, title, body, url, combined_text):
+    endpoint = args.llm_endpoint.strip() or default_llm_endpoint(args.llm_provider)
+    if not endpoint:
+        return None
+
+    prompt = build_llm_classification_prompt(title, body, url, combined_text, args.llm_max_chars)
+    parsed = None
+
+    if args.llm_provider == "ollama":
+        payload = {
+            "model": args.llm_model,
+            "prompt": prompt,
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": 0},
+        }
+        response = fetch_json_post(endpoint, payload, timeout=args.llm_timeout)
+        if isinstance(response, dict) and response.get("ok"):
+            parsed = parse_json_from_text(response.get("body", {}).get("response", ""))
+        elif isinstance(response, dict):
+            return {"error": response.get("error", "unknown"), "detail": response.get("detail", "")}
+    else:
+        api_key = load_llm_api_key(args.llm_api_key_file, args.llm_api_key_env)
+        if not api_key:
+            return {"error": "missing_api_key", "detail": args.llm_api_key_file or args.llm_api_key_env}
+
+        payload = {
+            "model": args.llm_model,
+            "temperature": 0,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are a strict JSON classifier. Return only JSON.",
+                },
+                {
+                    "role": "user",
+                    "content": prompt,
+                },
+            ],
+        }
+        headers = {"Authorization": f"Bearer {api_key}"}
+        response = fetch_json_post(endpoint, payload, timeout=args.llm_timeout, headers=headers)
+        if isinstance(response, dict) and response.get("ok"):
+            choices = response.get("body", {}).get("choices")
+            if isinstance(choices, list) and choices:
+                content = choices[0].get("message", {}).get("content", "")
+                parsed = parse_json_from_text(content)
+        elif isinstance(response, dict):
+            return {"error": response.get("error", "unknown"), "detail": response.get("detail", "")}
+
+    if args.llm_request_delay > 0:
+        time.sleep(args.llm_request_delay)
+
+    if not isinstance(parsed, dict):
+        return {"error": "parse_failure", "detail": "LLM response could not be parsed as JSON"}
+
+    attacks = normalize_attack_list(parsed.get("attacks", []))
+    country_value = parsed.get("victim_country_codes")
+    if country_value is None:
+        country_value = parsed.get("countries", [])
+    countries = normalize_country_codes(country_value)
+
+    is_real_incident = bool(parsed.get("is_real_incident", False))
+    confidence = parsed.get("confidence", 0.0)
+    try:
+        confidence = float(confidence)
+    except (TypeError, ValueError):
+        confidence = 0.0
+    confidence = max(0.0, min(1.0, confidence))
+
+    rationale = parsed.get("rationale", "")
+    if not isinstance(rationale, str):
+        rationale = ""
+    rationale = rationale.strip()
+
+    evidence_countries = [c for c in extract_countries(combined_text, url) if c != "?"]
+    if evidence_countries:
+        countries = [c for c in countries if c in evidence_countries]
+
+    if len(countries) > 3:
+        countries = []
+
+    if not countries:
+        countries = ["?"]
+
+    if not is_real_incident:
+        attacks = ["Unknown"]
+        countries = ["?"]
+    elif not attacks:
+        attacks = ["Others"]
+
+    return {
+        "is_real_incident": is_real_incident,
+        "attacks": attacks,
+        "countries": countries,
+        "confidence": confidence,
+        "rationale": rationale,
+        "error": "",
+        "detail": "",
+    }
+
+
+def combine_classifications(args, rule_score, rule_reasons, rule_attacks, rule_countries, llm_result):
+    rule_accepted = rule_score >= args.min_score
+
+    if args.classification_mode == "rules":
+        return {
+            "accepted": rule_accepted,
+            "attacks": rule_attacks,
+            "countries": rule_countries,
+            "reasons": rule_reasons,
+            "classifier": "rules",
+            "llm_confidence": "",
+            "llm_rationale": "",
+            "llm_error": "",
+        }
+
+    if not llm_result or llm_result.get("error"):
+        llm_error = llm_result.get("error", "unavailable") if isinstance(llm_result, dict) else "unavailable"
+        if args.classification_mode == "llm":
+            merged_reasons = rule_reasons
+            error_reason = f"llm_error:{llm_error}"
+            if merged_reasons:
+                merged_reasons = f"{merged_reasons};{error_reason}"
+            else:
+                merged_reasons = error_reason
+            return {
+                "accepted": False,
+                "attacks": ["Others"],
+                "countries": ["?"],
+                "reasons": merged_reasons,
+                "classifier": "llm_error",
+                "llm_confidence": "",
+                "llm_rationale": "",
+                "llm_error": llm_error,
+            }
+
+        merged_reasons = rule_reasons
+        fallback_reason = f"llm_{llm_error}"
+        if merged_reasons:
+            merged_reasons = f"{merged_reasons};{fallback_reason}"
+        else:
+            merged_reasons = fallback_reason
+        return {
+            "accepted": rule_accepted,
+            "attacks": rule_attacks,
+            "countries": rule_countries,
+            "reasons": merged_reasons,
+            "classifier": f"{args.classification_mode}:rules_fallback",
+            "llm_confidence": "",
+            "llm_rationale": "",
+            "llm_error": llm_error,
+        }
+
+    llm_accepted = llm_result["is_real_incident"]
+    if args.classification_mode == "llm":
+        llm_attacks = llm_result["attacks"] if llm_result["attacks"] else ["Unknown"]
+        llm_countries = llm_result["countries"] if llm_result["countries"] else ["?"]
+    else:
+        llm_attacks = llm_result["attacks"] if llm_result["attacks"] else rule_attacks
+        llm_countries = llm_result["countries"] if llm_result["countries"] else rule_countries
+
+    if not llm_accepted:
+        llm_attacks = ["Unknown"]
+        llm_countries = ["?"]
+    llm_confidence = llm_result["confidence"]
+    llm_rationale = llm_result["rationale"]
+
+    if args.classification_mode == "llm":
+        merged_reasons = rule_reasons
+        llm_reason = f"llm:{llm_rationale}" if llm_rationale else "llm"
+        if merged_reasons:
+            merged_reasons = f"{merged_reasons};{llm_reason}"
+        else:
+            merged_reasons = llm_reason
+        return {
+            "accepted": llm_accepted,
+            "attacks": llm_attacks,
+            "countries": llm_countries,
+            "reasons": merged_reasons,
+            "classifier": "llm",
+            "llm_confidence": f"{llm_confidence:.3f}",
+            "llm_rationale": llm_rationale,
+            "llm_error": "",
+        }
+
+    use_llm = llm_confidence >= args.llm_min_confidence
+    if use_llm:
+        merged_reasons = rule_reasons
+        llm_reason = f"llm_override:{llm_rationale}" if llm_rationale else "llm_override"
+        if merged_reasons:
+            merged_reasons = f"{merged_reasons};{llm_reason}"
+        else:
+            merged_reasons = llm_reason
+        return {
+            "accepted": llm_accepted,
+            "attacks": llm_attacks,
+            "countries": llm_countries,
+            "reasons": merged_reasons,
+            "classifier": "hybrid:llm_override",
+            "llm_confidence": f"{llm_confidence:.3f}",
+            "llm_rationale": llm_rationale,
+            "llm_error": "",
+        }
+
+    merged_reasons = rule_reasons
+    low_conf_reason = f"llm_low_conf:{llm_confidence:.2f}"
+    if merged_reasons:
+        merged_reasons = f"{merged_reasons};{low_conf_reason}"
+    else:
+        merged_reasons = low_conf_reason
+    return {
+        "accepted": rule_accepted,
+        "attacks": rule_attacks,
+        "countries": rule_countries,
+        "reasons": merged_reasons,
+        "classifier": "hybrid:rules",
+        "llm_confidence": f"{llm_confidence:.3f}",
+        "llm_rationale": llm_rationale,
+        "llm_error": "",
+    }
+
+
 def build_periods(start_dt, end_dt):
     periods = []
     current = datetime(start_dt.year, start_dt.month, 1)
@@ -642,7 +1180,8 @@ def write_monthly_output(path, counter, periods):
 def write_diagnostics(path, rows):
     fields = [
         "story_id", "story_time", "period", "title", "url", "score", "accepted",
-        "reasons", "attacks", "countries", "comment_count", "descendants"
+        "reasons", "attacks", "countries", "comment_count", "descendants",
+        "classifier", "llm_confidence", "llm_rationale", "llm_error"
     ]
     with open(path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
@@ -851,6 +1390,9 @@ def main():
     args.comment_workers = max(1, args.comment_workers)
     args.gather_workers = max(1, args.gather_workers)
     args.prefetch_workers = max(1, args.prefetch_workers)
+    args.status_every = max(1, args.status_every)
+    args.llm_min_confidence = max(0.0, min(1.0, args.llm_min_confidence))
+    args.llm_max_chars = max(500, args.llm_max_chars)
 
     if args.reprocess_cached and args.resume:
         print("Warning: --reprocess-cached overrides --resume; starting from batch 1 with cached data")
@@ -872,6 +1414,30 @@ def main():
             print("Warning: checkpoint config differs from current args; ignoring checkpoint")
             checkpoint = None
 
+    reprocess_seed_checkpoint = None
+    reprocess_seed_story_ids = None
+    if args.reprocess_cached:
+        # Fast path: read candidate list from cache meta file instead of parsing a large checkpoint.
+        if args.use_cache and args.cache_dir:
+            reprocess_seed_story_ids = load_cached_story_candidates(
+                args.cache_dir,
+                start_dt,
+                args.max_items,
+                verbose=args.verbose,
+            )
+
+        if not reprocess_seed_story_ids:
+            if args.verbose:
+                print("Loading story candidates from checkpoint...")
+            candidate_seed = load_checkpoint(args.checkpoint_file)
+            if candidate_seed and checkpoint_matches_core_config(candidate_seed.get("config"), args):
+                if isinstance(candidate_seed.get("story_id_candidates"), list) and candidate_seed.get("story_id_candidates"):
+                    reprocess_seed_checkpoint = candidate_seed
+                else:
+                    print("Warning: reprocess checkpoint has no story_id_candidates; falling back to candidate gather")
+            elif candidate_seed:
+                print("Warning: reprocess checkpoint core config differs; falling back to candidate gather")
+
     if checkpoint:
         output_file = checkpoint.get("output_file", "")
         diag_file = checkpoint.get("diag_file", "")
@@ -889,17 +1455,24 @@ def main():
         output_file = args.output_file.strip() or get_default_filename("hn_pilot_output")
         diag_file = args.diagnostics_file.strip() or get_default_filename("hn_pilot_diagnostics")
         summary_file = args.summary_file.strip() or get_default_filename("hn_pilot_summary")
-        story_id_candidates = gather_story_id_candidates(
-            args.max_items,
-            args.timeout,
-            start_dt=start_dt,
-            verbose=args.verbose,
-            use_cache=args.use_cache,
-            cache_dir=args.cache_dir,
-            refresh_candidates=args.refresh_candidates,
-            request_delay=args.request_delay,
-            gather_workers=args.gather_workers,
-        )
+        if reprocess_seed_story_ids:
+            story_id_candidates = reprocess_seed_story_ids
+        elif reprocess_seed_checkpoint:
+            story_id_candidates = reprocess_seed_checkpoint.get("story_id_candidates", [])
+            if args.verbose:
+                print(f"Loaded story candidates from checkpoint: {len(story_id_candidates)}")
+        else:
+            story_id_candidates = gather_story_id_candidates(
+                args.max_items,
+                args.timeout,
+                start_dt=start_dt,
+                verbose=args.verbose,
+                use_cache=args.use_cache,
+                cache_dir=args.cache_dir,
+                refresh_candidates=args.refresh_candidates,
+                request_delay=args.request_delay,
+                gather_workers=args.gather_workers,
+            )
         if not story_id_candidates:
             print("Error: could not gather HN story candidates", file=sys.stderr)
             return 1
@@ -915,7 +1488,7 @@ def main():
 
     init_diagnostics_file(diag_file, resume=bool(checkpoint))
 
-    if args.use_cache and not checkpoint:
+    if args.use_cache and not checkpoint and not args.reprocess_cached:
         prefetch_all_candidates(
             story_id_candidates,
             timeout=args.timeout,
@@ -931,8 +1504,31 @@ def main():
         print(f"Window: {start_dt.date()} to {end_dt.date()}")
         print(f"Batch size: {batch_size}")
         print(f"Parallel workers: items={args.max_workers}, comments={args.comment_workers}")
+        print(f"Classification mode: {args.classification_mode}")
+        if args.classification_mode in ("llm", "hybrid"):
+            endpoint = args.llm_endpoint.strip() or default_llm_endpoint(args.llm_provider)
+            print(f"LLM provider: {args.llm_provider}")
+            print(f"LLM endpoint: {endpoint or 'n/a'}")
+            print(f"LLM model: {args.llm_model}")
+            if args.classification_mode == "hybrid":
+                print(f"LLM min confidence: {args.llm_min_confidence:.2f}")
         if checkpoint:
             print(f"Resuming from batch {resume_batch_index + 1}")
+
+    if args.classification_mode in ("llm", "hybrid"):
+        endpoint = args.llm_endpoint.strip() or default_llm_endpoint(args.llm_provider)
+        if not endpoint:
+            print(
+                "Warning: no LLM endpoint resolved; falling back to rules unless endpoint is provided",
+                file=sys.stderr,
+            )
+        if args.llm_provider in ("openrouter", "custom"):
+            api_key = load_llm_api_key(args.llm_api_key_file, args.llm_api_key_env)
+            if not api_key:
+                print(
+                    f"Warning: API key missing ({args.llm_api_key_env} env or --llm-api-key-file); LLM calls will be skipped and rules fallback will be used",
+                    file=sys.stderr,
+                )
 
     total_story_ids = len(story_id_candidates)
     total_batches = (total_story_ids + batch_size - 1) // batch_size if total_story_ids > 0 else 0
@@ -973,15 +1569,22 @@ def main():
         if args.verbose:
             print(
                 f"Processing batch {batch_number}: items {batch_start + 1}-{batch_end} of {total_story_ids} "
-                f"(date range: {batch_min_dt} to {batch_max_dt})"
+                f"(date range: {batch_min_dt} to {batch_max_dt})",
+                flush=True,
             )
 
         batch_accepted = 0
         batch_rejected = 0
         batch_diag_rows = []
 
-        for item_id in batch_story_ids:
+        for batch_idx, item_id in enumerate(batch_story_ids, start=1):
             scanned_items += 1
+            if args.verbose and (batch_idx % args.status_every == 0):
+                print(
+                    f"  Batch {batch_number} progress: {batch_idx}/{len(batch_story_ids)} ids "
+                    f"(scanned stories={scanned_stories}, scored candidates={accepted + rejected})",
+                    flush=True,
+                )
             item = fetched_items.get(item_id)
             if not item or item.get("deleted") or item.get("dead"):
                 continue
@@ -1007,8 +1610,11 @@ def main():
             if not contains_cyber_hint(base_text):
                 continue
 
-            # Early rejection: skip stories without real incident signal
-            if not has_real_incident_signal(title, body, url):
+            use_early_reject = (
+                args.classification_mode == "rules"
+                or (args.classification_mode in ("llm", "hybrid") and not args.llm_disable_early_reject)
+            )
+            if use_early_reject and not has_real_incident_signal(title, body, url):
                 continue
 
             title, body, url, combined_text, comment_count = collect_story_text(
@@ -1022,13 +1628,29 @@ def main():
             )
 
             score, reasons = score_incident(combined_text, url, title)
-            accepted_flag = score >= args.min_score
+            rule_attacks = sorted(detect_attacks(combined_text.upper()))
+            if not rule_attacks:
+                rule_attacks = ["Others"]
 
-            attacks = sorted(detect_attacks(combined_text.upper()))
-            if not attacks:
-                attacks = ["Others"]
+            rule_countries = extract_countries(combined_text, url)
 
-            countries = extract_countries(combined_text, url)
+            llm_result = None
+            if args.classification_mode in ("llm", "hybrid"):
+                llm_result = llm_classify_story(args, title, body, url, combined_text)
+
+            classification = combine_classifications(
+                args,
+                rule_score=score,
+                rule_reasons=reasons,
+                rule_attacks=rule_attacks,
+                rule_countries=rule_countries,
+                llm_result=llm_result,
+            )
+
+            accepted_flag = classification["accepted"]
+            attacks = classification["attacks"]
+            countries = classification["countries"]
+            reasons = classification["reasons"]
             period = story_dt.strftime("%m/%Y")
             if period not in counter["DDoS-US"]:
                 continue
@@ -1058,6 +1680,10 @@ def main():
                 "countries": "|".join(countries),
                 "comment_count": comment_count,
                 "descendants": item.get("descendants", 0),
+                "classifier": classification["classifier"],
+                "llm_confidence": classification["llm_confidence"],
+                "llm_rationale": classification["llm_rationale"],
+                "llm_error": classification["llm_error"],
             })
 
         append_diagnostics_rows(diag_file, batch_diag_rows)
@@ -1091,7 +1717,8 @@ def main():
             print(
                 f"Batch {batch_number} done: accepted={batch_accepted}, rejected={batch_rejected}, "
                 f"cumulative accepted={accepted}, cumulative rejected={rejected}, "
-                f"batch_time={format_duration(batch_elapsed)}, ETA={format_duration(eta_seconds)}"
+                f"batch_time={format_duration(batch_elapsed)}, ETA={format_duration(eta_seconds)}",
+                flush=True,
             )
 
     write_monthly_output(output_file, counter, periods)

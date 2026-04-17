@@ -36,6 +36,12 @@ python hn_pilot.py \
   --comment-workers 3 \
   --verbose
 
+
+python hn_pilot.py --days-back 365 --max-items 0 --use-cache --cache-dir .hn_cache_1year --checkpoint-file hn_checkpoint_1year.json --refresh-candidates --batch-size 500 --max-comments 0 --request-delay 0 --gather-workers 120 --prefetch-workers 160 --max-workers 8 --comment-workers 3 --verbose
+
+Started 9:05am Wed.
+
+
 Notes:
 - --max-items 0 means time-window bounded gathering (unlimited until cutoff).
 - --refresh-candidates rebuilds the candidate list for this window.
