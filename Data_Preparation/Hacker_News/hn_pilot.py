@@ -74,6 +74,35 @@ ATTACKS = [
     "Others",
 ]
 
+ATTACKS_ANNOTATED = {
+    "DDoS":                        "volumetric or protocol attack overwhelming a service with traffic to cause downtime or degradation",
+    "Phishing":                    "social engineering via deceptive emails, messages, or fake pages to trick a human user into surrendering credentials or installing malware",
+    "Ransomware":                  "malware that encrypts victim data or systems and demands payment for decryption or non-publication",
+    "Password Attack":             "targeted guessing or cracking of specific passwords, distinct from automated stuffing of leaked credential lists",
+    "SQL Injection":               "exploitation of unsanitised database inputs to extract, modify, or delete data",
+    "Account Hijacking":           "unauthorised takeover of an existing user or admin account, regardless of the initial access method",
+    "Defacement":                  "unauthorised alteration of the visible content of a website or public-facing system",
+    "Trojan":                      "malicious code disguised as or bundled with legitimate software to gain covert access",
+    "Vulnerability":               "exploitation of a known software or hardware flaw (with a CVE or named bug) that does not qualify as a zero-day",
+    "Zero-day":                    "exploitation of a previously unknown or unpatched vulnerability with no available fix at the time of attack",
+    "Advanced persistent threat":  "long-term, targeted intrusion campaign by a sophisticated actor (often nation-state) maintaining covert access over time",
+    "XSS":                         "injection of malicious scripts into web pages viewed by other users to steal data or hijack sessions",
+    "Malware":                     "malicious software causing harm that does not fit a more specific category (ransomware, trojan, spyware, etc.)",
+    "Data Breach":                 "unauthorised access to and exfiltration or exposure of sensitive, private, or confidential data",
+    "Disinformation/Misinformation": "deliberate creation or amplification of false information to deceive, manipulate, or destabilise",
+    "Targeted Attack":             "a deliberate, specific attack against a named organisation or individual where the method is unclear or does not fit another category",
+    "Adware":                      "software that displays unwanted advertisements, often bundled with free software without clear consent",
+    "Brute Force Attack":          "automated, exhaustive trial of credential combinations or keys without using a pre-existing leaked list",
+    "Malvertising":                "injection of malicious code into legitimate advertising networks to infect users via ad content",
+    "Backdoor":                    "covert mechanism installed on a system to allow persistent unauthorised remote access, bypassing normal authentication",
+    "Botnet":                      "network of compromised machines coordinated by an attacker for spam, DDoS, fraud, or other large-scale malicious activity",
+    "Cryptojacking":               "unauthorised use of a victim's computing resources to mine cryptocurrency",
+    "Worms":                       "self-replicating malware that spreads autonomously across networks without user interaction",
+    "Spyware":                     "software that covertly monitors and exfiltrates user activity, keystrokes, or communications",
+    "Unknown":                     "attack method is not described or cannot be determined from the text",
+    "Others":                      "attack is clearly described but does not match any category above — explain in rationale",
+}
+
 MALWARE_KEYWORDS = [
     "MALWARE", "WIPER", "TROJAN", "DROPPER", "SPYWARE", "PEGASUS", "MALVERTIS",
     "RANSOMWARE", "VIRUS", "WORM", "KEYLOG", "KEYSTROKE LOG", "MALICIOUS CODE",
@@ -393,7 +422,7 @@ def save_checkpoint(path, payload):
 
 def diagnostics_fields():
     return [
-        "story_id", "story_time", "period", "title", "url", "score", "accepted",
+        "story_id", "story_time", "period", "title", "url", "text", "body", "score", "accepted",
         "reasons", "attacks", "countries", "comment_count", "descendants",
         "classifier", "llm_confidence", "llm_rationale", "llm_error"
     ]
@@ -853,31 +882,57 @@ def load_llm_api_key(api_key_file, api_key_env):
 
 
 def build_llm_classification_prompt(title, body, url, combined_text, max_chars):
-    allowed_attacks = ", ".join(ATTACKS)
+    # allowed_attacks = ", ".join(ATTACKS)
     allowed_countries = ", ".join([country for country in COUNTRIES if country != "ALL"])
     clipped = truncate_text(combined_text, max_chars)
 
     return (
-        "Classify this Hacker News story for cyber-incident extraction. "
-        "Return ONLY valid JSON with this schema: "
-        "{\"is_real_incident\": bool, \"attacks\": [string], \"victim_country_codes\": string, "
-        "\"confidence\": number, \"rationale\": string}.\n"
-        "Rules:\n"
-        "- is_real_incident=true only for specific real-world cyber incidents, breaches, attacks, or exploitation events.\n"
-        "- Exclude tutorials, opinions, prevention advice, tools, product launches, and research-only writeups without a concrete incident victim.\n"
-        "- attacks must be chosen only from this list: "
-        f"{allowed_attacks}.\n"
-        "- victim_country_codes must be ONLY victim country codes (not attacker origin), using '-' as a separator.\n"
-        f"- valid country codes are: {allowed_countries}.\n"
-        "- victim_country_codes must be one of: '?' or a dash-separated code list like 'US' or 'US-GB'.\n"
-        "- Do not output broad/global lists. If evidence is unclear, use '?'.\n"
-        "- If is_real_incident=false then attacks must be ['Unknown'] and victim_country_codes must be '?'.\n"
-        "- confidence must be a value between 0 and 1.\n"
-        "- rationale must be a short phrase.\n\n"
-        f"TITLE: {title}\n"
-        f"BODY: {body}\n"
-        f"URL: {url}\n"
-        f"TEXT: {clipped}\n"
+"Classify this Hacker News story for cyber-incident extraction. "
+"Return ONLY valid JSON matching this schema exactly: "
+"{\"rationale\": string, \"is_real_incident\": bool, \"attacks\": [string], "
+"\"victim_country_codes\": string, \"confidence\": number}.\n\n"
+
+"## Instructions\n"
+"Write rationale FIRST, then let it determine your other fields.\n\n"
+
+"### is_real_incident\n"
+"true ONLY for a single, specific, named, real-world incident with an identifiable victim — "
+"not for articles that discuss cyber incidents in general, report on trends, or describe "
+"multiple historical incidents. "
+"Exclude tutorials, opinions, prevention advice, tool releases, and research without a concrete victim.\n\n"
+
+"### attacks\n"
+"Match the described behaviour to ONLY one of these definitions. "
+"The attack method must be explicitly described in the text — do not infer from outcomes. "
+"Verbs like 'hacked', 'stole', 'leaked', 'compromised' describe outcomes, not methods. "
+"When in doubt, use ['Unknown'] — it is always better to use ['Unknown'] than to guess. "
+"If no definition fits or the method is not described, use ['Unknown'].\n"
+f"{chr(10).join(f'  - {k}: {v}' for k, v in ATTACKS_ANNOTATED.items())}\n\n"
+
+"### victim_country_codes\n"
+f"Use only these codes: {allowed_countries}.\n"
+"Record where the VICTIM is located only — the attacker's country is irrelevant. "
+"In '[Subject] hacked/attacked/breached [object]', subject is the attacker, object is the victim. "
+"Only assign a code if the victim's country is explicitly named in the text "
+"(e.g. 'Australian hospital', 'UK government'). "
+"Do not infer from company names, domains, or world knowledge. "
+"'International' or 'global' describes operation scope, not victim location. "
+"Use '-' as the only separator (e.g. 'AU-SE'). Prefer '?' over guessing.\n\n"
+
+"### confidence\n"
+"Float 0-1 based only on evidence present in the text.\n\n"
+
+"### rationale\n"
+"One sentence citing specific evidence from THIS story for your attack and country choices. "
+"If no attack method is named, state that — then attacks must be ['Unknown']. "
+"If no victim country is named, state that — then victim_country_codes must be '?'. "
+"If is_real_incident=false, attacks must be ['Unknown'] and victim_country_codes must be '?'.\n\n"
+
+"## Story to classify\n"
+f"TITLE: {title}\n"
+f"URL: {url}\n"
+f"BODY: {body}\n"
+f"TEXT: {clipped}\n"
     )
 
 
@@ -937,24 +992,25 @@ def llm_classify_story(args, title, body, url, combined_text):
     if not isinstance(parsed, dict):
         return {"error": "parse_failure", "detail": "LLM response could not be parsed as JSON"}
 
+
+    # New schema: rationale first, then is_real_incident, attacks, victim_country_codes, confidence
+    rationale = parsed.get("rationale", "")
+    if not isinstance(rationale, str):
+        rationale = ""
+    rationale = rationale.strip()
+
+    is_real_incident = bool(parsed.get("is_real_incident", False))
     attacks = normalize_attack_list(parsed.get("attacks", []))
     country_value = parsed.get("victim_country_codes")
     if country_value is None:
         country_value = parsed.get("countries", [])
     countries = normalize_country_codes(country_value)
-
-    is_real_incident = bool(parsed.get("is_real_incident", False))
     confidence = parsed.get("confidence", 0.0)
     try:
         confidence = float(confidence)
     except (TypeError, ValueError):
         confidence = 0.0
     confidence = max(0.0, min(1.0, confidence))
-
-    rationale = parsed.get("rationale", "")
-    if not isinstance(rationale, str):
-        rationale = ""
-    rationale = rationale.strip()
 
     evidence_countries = [c for c in extract_countries(combined_text, url) if c != "?"]
     if evidence_countries:
@@ -1035,27 +1091,26 @@ def combine_classifications(args, rule_score, rule_reasons, rule_attacks, rule_c
             "llm_error": llm_error,
         }
 
+
     llm_accepted = llm_result["is_real_incident"]
     if args.classification_mode == "llm":
         llm_attacks = llm_result["attacks"] if llm_result["attacks"] else ["Unknown"]
-        llm_countries = llm_result["countries"] if llm_result["countries"] else ["?"]
+        llm_countries = llm_result["countries"] if llm_result.get("countries") else ["?"]
     else:
         llm_attacks = llm_result["attacks"] if llm_result["attacks"] else rule_attacks
-        llm_countries = llm_result["countries"] if llm_result["countries"] else rule_countries
+        llm_countries = llm_result["countries"] if llm_result.get("countries") else rule_countries
 
     if not llm_accepted:
         llm_attacks = ["Unknown"]
         llm_countries = ["?"]
-    llm_confidence = llm_result["confidence"]
-    llm_rationale = llm_result["rationale"]
+
+    # Always use rationale and confidence from new schema
+    llm_confidence = llm_result.get("confidence", "")
+    llm_rationale = llm_result.get("rationale", "")
 
     if args.classification_mode == "llm":
+        # Only include rule-based reasons, do not append rationale to avoid duplication
         merged_reasons = rule_reasons
-        llm_reason = f"llm:{llm_rationale}" if llm_rationale else "llm"
-        if merged_reasons:
-            merged_reasons = f"{merged_reasons};{llm_reason}"
-        else:
-            merged_reasons = llm_reason
         return {
             "accepted": llm_accepted,
             "attacks": llm_attacks,
@@ -1673,6 +1728,8 @@ def main():
                 "period": period,
                 "title": title,
                 "url": url,
+                "text": item.get("text", ""),
+                "body": body,
                 "score": round(score, 2),
                 "accepted": int(accepted_flag),
                 "reasons": reasons,

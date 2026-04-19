@@ -1,2 +1,2 @@
 run_timestamp_utc,days_back,max_items,max_comments,min_score,scanned_raw_items,scanned_stories,cyber_candidates_scored,accepted_incidents,rejected_candidates,reject_rate,us_share_accepted,non_us_share_accepted,unknown_share_accepted,others_share_accepted,monthly_output_file,diagnostics_output_file
-2026-04-15T23:32:39Z,365,0,0,2.0,329350,328993,10894,3182,7712,0.707913,0.384364,0.310472,0.305164,0.014493,hn_pilot_output_20260415-04.csv,hn_pilot_diagnostics_20260415-04.csv
+2026-04-19T08:18:23Z,365,0,0,2.0,329350,325533,2399,2053,346,0.144227,0.027281,0.039511,0.933208,0.035596,hn_output.csv,hn_diagnostics.csv

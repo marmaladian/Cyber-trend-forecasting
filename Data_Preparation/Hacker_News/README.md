@@ -42,6 +42,9 @@ python hn_pilot.py --days-back 365 --max-items 0 --use-cache --cache-dir .hn_cac
 Started 9:05am Wed.
 
 
+python hn_pilot.py --days-back 365 --max-items 0 --batch-size 500 --max-comments 0 --min-score 2.0 --use-cache --cache-dir .hn_cache_1year --reprocess-cached --classification-mode llm --llm-provider ollama --llm-model qwen2.5:1.5b --status-every 25 --verbose --diagnostics-file hn_diagnostics.csv --output-file hn_output.csv --summary-file hn_summary.csv
+
+
 Notes:
 - --max-items 0 means time-window bounded gathering (unlimited until cutoff).
 - --refresh-candidates rebuilds the candidate list for this window.
